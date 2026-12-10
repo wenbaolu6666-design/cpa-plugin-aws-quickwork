@@ -336,14 +336,20 @@ func TestToolBridgeHardeningAndNativeProgressFallback(t *testing.T) {
 
 	// Fenced JSON with alternate key "parameters", namespace prefix, and parallel array.
 	fenced := "Let me check.\n```json\n[{\"name\":\"functions.read_file\",\"parameters\":{\"path\":\"a.go\"}},{\"tool\":\"mcp/run_cmd\",\"input\":{\"cmd\":\"ls\"}}]\n```"
-	clean, calls := parseClientToolCalls(fenced, allowed)
+	clean, calls, err := parseClientToolCalls(fenced, allowed)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if clean != "Let me check." || len(calls) != 2 || calls[0].Function.Name != "read_file" || calls[0].Function.Arguments != `{"path":"a.go"}` || calls[1].Function.Name != "run_cmd" {
 		t.Fatalf("fenced parse failed: clean=%q calls=%+v", clean, calls)
 	}
 
 	// Unknown tool tag must remain untouched as ordinary prose.
 	unknown := "See <tool_call>{\"name\":\"not_declared\",\"arguments\":{}}</tool_call> for details."
-	clean, calls = parseClientToolCalls(unknown, allowed)
+	clean, calls, err = parseClientToolCalls(unknown, allowed)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if clean != unknown || len(calls) != 0 {
 		t.Fatalf("unknown tool altered prose: clean=%q calls=%+v", clean, calls)
 	}
@@ -427,7 +433,7 @@ func TestOversizedPromptAttachmentAndFallbackTrimming(t *testing.T) {
 
 	// Test UTF-8-safe middle trimming when attachment upload is unavailable.
 	utf8Payload := map[string]any{"text": strings.Repeat("你好世界", 10000)} // 120 KB
-	if err := fitUserMessage(utf8Payload); err != nil {
+	if err := fitUserMessage(utf8Payload, utf8Payload["text"].(string), ""); err != nil {
 		t.Fatalf("fitUserMessage failed: %v", err)
 	}
 	trimmedSize, err := userMessageBytes(utf8Payload)
@@ -445,9 +451,9 @@ func TestSessionReuseAndMultiAccountIsolation(t *testing.T) {
 	m2 := []chatMessage{{Role: "user", Content: "first question"}, {Role: "assistant", Content: "first answer"}, {Role: "user", Content: "follow up"}}
 
 	sys := buildSystemPrompt(m1)
-	keyA := conversationKey("auth-A", nil, m1, sys)
-	keyA2 := conversationKey("auth-A", nil, m2, sys)
-	keyB := conversationKey("auth-B", nil, m2, sys)
+	keyA := conversationKey("auth-A", nil, m1, sys, id+"-smart", "")
+	keyA2 := conversationKey("auth-A", nil, m2, sys, id+"-smart", "")
+	keyB := conversationKey("auth-B", nil, m2, sys, id+"-smart", "")
 	if keyA != keyA2 {
 		t.Fatal("conversation key changed when messages grew")
 	}
@@ -741,7 +747,7 @@ func TestSessionReuseEndToEndRecovery(t *testing.T) {
 		t.Fatal(failure)
 	}
 	in1.deleteSession = false
-	conv := store.acquire(conversationKey("a1", nil, in1.messages, in1.systemPromptText))
+	conv := store.acquire(conversationKey("a1", nil, in1.messages, in1.systemPromptText, in1.model, in1.cacheKey))
 	res1, failure := performChat(t.Context(), dial(), in1, credential{Actor: "actor"}, chatOptions{}, func(string) bool { return true })
 	if failure != nil {
 		t.Fatal(failure)
@@ -759,7 +765,7 @@ func TestSessionReuseEndToEndRecovery(t *testing.T) {
 	}
 	in2.deleteSession = false
 	fullPrompt := in2.prompt
-	conv = store.acquire(conversationKey("a1", nil, in2.messages, in2.systemPromptText))
+	conv = store.acquire(conversationKey("a1", nil, in2.messages, in2.systemPromptText, in2.model, in2.cacheKey))
 	delta, ok := conv.delta(in2.messages)
 	if !ok {
 		t.Fatal("expected delta for turn 2")

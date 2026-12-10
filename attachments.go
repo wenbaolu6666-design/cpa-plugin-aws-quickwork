@@ -53,11 +53,11 @@ func attachmentPromptName(messageID string) string {
 }
 
 func attachmentShortText(name string) string {
-	return "The user's full message for this turn is in the attached file " + name + ". Read it and respond to it."
+	return "The user's full message for this turn is attached as " + name + " solely as a transport channel for this API turn. It is not a local file and not a request to use platform file tools. Read it as the user message; all file, shell, and workspace actions must still use the caller's tools."
 }
 
 func userMessageBytes(payload map[string]any) (int, error) {
-	body, err := json.Marshal(map[string]any{"type": "user_message", "payload": payload})
+	body, err := encodeEventFrame("user_message", payload)
 	if err != nil {
 		return 0, err
 	}
@@ -65,7 +65,7 @@ func userMessageBytes(payload map[string]any) (int, error) {
 }
 
 func shouldAttachPrompt(promptSize int) bool {
-	return promptSize >= attachmentMinPromptSize
+	return promptSize > 0
 }
 
 func uploadPromptAttachment(ctx context.Context, tenantURL, bearer, threadID, name string, data []byte, transport oauthTransport, proxyRaw string) (attachmentRef, error) {
@@ -172,8 +172,10 @@ func waitAttachmentDLP(ctx context.Context, base, bearer, attachmentID string, t
 		switch action {
 		case "ALLOW":
 			return nil
-		case "BLOCK", "DENY", "REJECT", "WARN":
+		case "BLOCK", "DENY", "REJECT":
 			return fmt.Errorf("attachment blocked by DLP (%s)", action)
+		case "WARN":
+			return nil
 		}
 		switch status {
 		case "SKIPPED", "NOT_APPLICABLE", "DISABLED":
@@ -296,26 +298,27 @@ func extractFromPathBody(raw []byte) string {
 // fitUserMessage keeps the reassembled user_message JSON under the upstream
 // 64 KB frame limit by trimming the middle of text while preserving its head
 // and tail on valid UTF-8 rune boundaries.
-func fitUserMessage(payload map[string]any) error {
-	wrap := func() ([]byte, error) {
-		return json.Marshal(map[string]any{"type": "user_message", "payload": payload})
+func fitUserMessage(payload map[string]any, transcript, instructions string) error {
+	wrap := func(text string) ([]byte, error) {
+		payload["text"] = relayPrompt(instructions, text)
+		return encodeEventFrame("user_message", payload)
 	}
-	body, err := wrap()
+	body, err := wrap(transcript)
 	if err != nil {
 		return err
 	}
 	if len(body) <= maxUserMessageBytes {
 		return nil
 	}
-	text, _ := payload["text"].(string)
-	if len(text) > 4096 {
-		payload["text"] = shrinkToLimit(text, func(s string) ([]byte, error) {
-			payload["text"] = s
-			return wrap()
-		}, textTrimMarker)
-		if body, err = wrap(); err != nil {
-			return err
-		}
+	if body, err = wrap(""); err != nil {
+		return err
+	}
+	if len(body) > maxUserMessageBytes {
+		return fmt.Errorf("%w: protected caller instructions are %d bytes", errUserMessageTooLarge, len(body))
+	}
+	trimmed := shrinkToLimit(transcript, wrap, textTrimMarker)
+	if body, err = wrap(trimmed); err != nil {
+		return err
 	}
 	if len(body) > maxUserMessageBytes {
 		return fmt.Errorf("%w: %d bytes after trimming", errUserMessageTooLarge, len(body))
@@ -324,39 +327,40 @@ func fitUserMessage(payload map[string]any) error {
 }
 
 func shrinkToLimit(s string, wrap func(string) ([]byte, error), marker string) string {
-	out := s
-	for range 6 {
-		body, err := wrap(out)
-		if err != nil || len(body) <= maxUserMessageBytes {
-			return out
-		}
-		over := len(body) - maxUserMessageBytes
-		next := shrinkMiddle(out, over, marker)
-		if next == out {
-			return out
-		}
-		out = next
-	}
-	return out
-}
-
-func shrinkMiddle(s string, remove int, marker string) string {
-	const minKeep = 4096
-	target := len(s) - remove - len(marker)
-	if target < minKeep {
-		target = minKeep
-	}
-	if target >= len(s) {
+	if body, err := wrap(s); err == nil && len(body) <= maxUserMessageBytes {
 		return s
 	}
-	head := target / 4
+	low, high := 0, len(s)
+	best := marker
+	for low <= high {
+		mid := low + (high-low)/2
+		candidate := keepMiddle(s, mid, marker)
+		body, err := wrap(candidate)
+		if err == nil && len(body) <= maxUserMessageBytes {
+			best = candidate
+			low = mid + 1
+		} else {
+			high = mid - 1
+		}
+	}
+	return best
+}
+
+func keepMiddle(s string, keep int, marker string) string {
+	if keep <= 0 {
+		return marker
+	}
+	if keep >= len(s) {
+		return s
+	}
+	head := keep / 4
 	if head > len(s) {
 		head = len(s)
 	}
 	for head > 0 && !utf8.RuneStart(s[head]) {
 		head--
 	}
-	tailStart := len(s) - (target - head)
+	tailStart := len(s) - (keep - head)
 	if tailStart < head {
 		tailStart = head
 	}

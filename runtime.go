@@ -17,8 +17,8 @@ import (
 const (
 	id             = "aws-quickwork"
 	name           = "Amazon QuickWork"
-	version        = "0.3.5"
-	maxRPC         = 4 << 20
+	version        = "0.3.6-test.model-capabilities.1"
+	maxRPC         = 16 << 20
 	personal       = id + "-personal"
 	enterprise     = id + "-enterprise"
 	discoveryRoute = "/v0/management/plugins/" + id + "/oauth/discovery"
@@ -204,7 +204,30 @@ func models() pluginapi.ModelResponse {
 	list := make([]pluginapi.ModelInfo, 0, len(modes))
 	for _, mode := range modes {
 		model := id + "-" + mode
-		list = append(list, pluginapi.ModelInfo{ID: model, Object: "model", OwnedBy: id, Type: id, Name: model, DisplayName: name + " (" + mode + ")"})
+		list = append(list, pluginapi.ModelInfo{
+			ID:                         model,
+			Object:                     "model",
+			OwnedBy:                    id,
+			Type:                       id,
+			Name:                       model,
+			DisplayName:                name + " (" + mode + ")",
+			Description:                "Amazon QuickWork " + mode + " chat model with OpenAI-compatible streaming and caller tool calls.",
+			InputTokenLimit:            1_000_000,
+			OutputTokenLimit:           128_000,
+			ContextLength:              1_000_000,
+			MaxCompletionTokens:        128_000,
+			SupportedGenerationMethods: []string{"chat.completions"},
+			SupportedParameters:        []string{"messages", "tools", "tool_choice", "parallel_tool_calls", "reasoning_effort", "response_format", "stream", "stream_options"},
+			SupportedInputModalities:   []string{"text"},
+			SupportedOutputModalities:  []string{"text"},
+			Thinking: &pluginapi.ThinkingSupport{
+				Min:            0,
+				Max:            1,
+				ZeroAllowed:    true,
+				DynamicAllowed: true,
+				Levels:         []string{"off", "low", "medium", "high"},
+			},
+		})
 	}
 	return pluginapi.ModelResponse{Provider: id, Models: list}
 }

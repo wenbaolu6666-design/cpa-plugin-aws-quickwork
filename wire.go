@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
@@ -140,7 +141,9 @@ func aidpOutput(frame []byte) ([][]byte, error) {
 		var wrapper struct{ Type, Payload string }
 		if json.Unmarshal(frame, &wrapper) == nil && wrapper.Type == "" && wrapper.Payload != "" {
 			decoded, err := base64.StdEncoding.DecodeString(wrapper.Payload)
-			return [][]byte{decoded}, err
+			if err == nil {
+				return [][]byte{decoded}, nil
+			}
 		}
 		return [][]byte{frame}, nil
 	}
@@ -153,8 +156,13 @@ func aidpOutput(frame []byte) ([][]byte, error) {
 			}
 			return nil, io.ErrUnexpectedEOF
 		}
-		size := int(binary.BigEndian.Uint32(frame[0:4]))
-		headersLen := int(binary.BigEndian.Uint32(frame[4:8]))
+		sizeRaw := uint64(binary.BigEndian.Uint32(frame[0:4]))
+		headersRaw := uint64(binary.BigEndian.Uint32(frame[4:8]))
+		if sizeRaw < 16 || sizeRaw > uint64(len(frame)) || headersRaw > sizeRaw-16 {
+			return nil, errors.New("invalid event frame")
+		}
+		size := int(sizeRaw)
+		headersLen := int(headersRaw)
 		if size < 16 || size > len(frame) || headersLen > size-16 ||
 			crc32.ChecksumIEEE(frame[:8]) != binary.BigEndian.Uint32(frame[8:12]) ||
 			crc32.ChecksumIEEE(frame[:size-4]) != binary.BigEndian.Uint32(frame[size-4:size]) {
@@ -183,10 +191,35 @@ func aidpOutput(frame []byte) ([][]byte, error) {
 			frame = frame[size:]
 			continue
 		}
-		var wrapper struct{ Payload string }
-		if json.Unmarshal(payload, &wrapper) != nil || wrapper.Payload == "" {
-			if firstErr == nil {
-				firstErr = errors.New("invalid event payload")
+		var wrapper struct{ Type, Payload string }
+		trimmed := bytes.TrimSpace(payload)
+		if len(trimmed) == 0 {
+			frame = frame[size:]
+			continue
+		}
+		if json.Unmarshal(trimmed, &wrapper) != nil {
+			var typed struct{ Type string }
+			if json.Unmarshal(trimmed, &typed) == nil && typed.Type != "" {
+				result = append(result, trimmed)
+			} else if !json.Valid(trimmed) {
+				if firstErr == nil {
+					firstErr = errors.New("invalid event payload")
+				}
+			}
+			frame = frame[size:]
+			continue
+		}
+		if wrapper.Type != "" {
+			result = append(result, trimmed)
+			frame = frame[size:]
+			continue
+		}
+		if wrapper.Payload == "" {
+			if json.Valid(trimmed) {
+				var typed struct{ Type string }
+				if json.Unmarshal(trimmed, &typed) == nil && typed.Type != "" {
+					result = append(result, trimmed)
+				}
 			}
 			frame = frame[size:]
 			continue

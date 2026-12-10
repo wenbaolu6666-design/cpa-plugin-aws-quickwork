@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"strings"
 	"unicode"
 )
@@ -90,7 +91,7 @@ func forwardToolDefinitions(functions []requestedFunction, rawChoice json.RawMes
 			payload["tool_choice"] = choice
 		}
 	}
-	body, err := json.MarshalIndent(payload, "", "  ")
+	body, err := json.Marshal(payload)
 	if err != nil {
 		return ""
 	}
@@ -166,21 +167,23 @@ func resolveToolName(name string, allowed map[string]bool) string {
 		return name
 	}
 	lower := strings.ToLower(name)
+	var caseMatch string
 	for candidate := range allowed {
 		if strings.ToLower(candidate) == lower {
-			return candidate
+			if caseMatch != "" && caseMatch != candidate {
+				return ""
+			}
+			caseMatch = candidate
 		}
+	}
+	if caseMatch != "" {
+		return caseMatch
 	}
 	for _, prefix := range []string{"functions.", "function.", "tools.", "tool."} {
 		if strings.HasPrefix(lower, prefix) {
 			if resolved := resolveToolName(strings.TrimSpace(name[len(prefix):]), allowed); resolved != "" {
 				return resolved
 			}
-		}
-	}
-	if i := strings.LastIndexAny(name, "./:"); i >= 0 && i+1 < len(name) {
-		if resolved := resolveToolName(strings.TrimSpace(name[i+1:]), allowed); resolved != "" {
-			return resolved
 		}
 	}
 	var match string
@@ -250,28 +253,44 @@ func rawArgumentText(raw json.RawMessage) string {
 }
 
 func normalizeArguments(raw json.RawMessage) string {
+	text, err := normalizeArgumentsObject(raw)
+	if err != nil {
+		return "{}"
+	}
+	return text
+}
+
+func normalizeArgumentsObject(raw json.RawMessage) (string, error) {
 	text := rawArgumentText(raw)
 	if text == "" || text == "null" {
-		return "{}"
+		return "{}", nil
 	}
-	if !json.Valid([]byte(text)) {
-		return "{}"
-	}
+	decoder := json.NewDecoder(strings.NewReader(text))
+	decoder.UseNumber()
 	var compacted any
-	if json.Unmarshal([]byte(text), &compacted) != nil {
-		return "{}"
+	if err := decoder.Decode(&compacted); err != nil {
+		return "", fmt.Errorf("invalid tool arguments: %w", err)
+	}
+	if err := decoder.Decode(new(any)); err != io.EOF {
+		return "", fmt.Errorf("invalid tool arguments: trailing data")
+	}
+	if _, ok := compacted.(map[string]any); !ok {
+		return "", fmt.Errorf("tool arguments must be a JSON object")
 	}
 	body, err := json.Marshal(compacted)
 	if err != nil || len(body) == 0 || string(body) == "null" {
-		return "{}"
+		return "", fmt.Errorf("tool arguments could not be normalized")
 	}
-	return string(body)
+	return string(body), nil
 }
 
-func invocationsFromEnvelopes(envelopes []toolCallEnvelope, allowed map[string]bool) []toolInvocation {
+func invocationsFromEnvelopes(envelopes []toolCallEnvelope, allowed map[string]bool, requireArgs bool) ([]toolInvocation, error) {
 	out := make([]toolInvocation, 0, len(envelopes))
 	for _, env := range envelopes {
 		name, args := env.resolved()
+		if requireArgs && len(args) == 0 {
+			continue
+		}
 		name = resolveToolName(name, allowed)
 		if name == "" {
 			continue
@@ -281,10 +300,14 @@ func invocationsFromEnvelopes(envelopes []toolCallEnvelope, allowed map[string]b
 			Type: "function",
 		}
 		call.Function.Name = name
-		call.Function.Arguments = normalizeArguments(args)
+		arguments, err := normalizeArgumentsObject(args)
+		if err != nil {
+			return nil, err
+		}
+		call.Function.Arguments = arguments
 		out = append(out, call)
 	}
-	return out
+	return out, nil
 }
 
 func findToolTag(text string) (start int, open, close string) {
@@ -301,7 +324,45 @@ func findToolTag(text string) (start int, open, close string) {
 	return start, open, close
 }
 
-func extractTaggedToolCalls(text string, allowed map[string]bool) (string, []toolInvocation) {
+func taggedBodyEnd(text string, bodyStart int, closeTag string) (int, int, error) {
+	if bodyStart < 0 || bodyStart > len(text) {
+		return 0, 0, fmt.Errorf("invalid tool tag offset")
+	}
+	decoder := json.NewDecoder(strings.NewReader(text[bodyStart:]))
+	decoder.UseNumber()
+	var raw json.RawMessage
+	if err := decoder.Decode(&raw); err != nil {
+		return 0, 0, fmt.Errorf("invalid tool call JSON: %w", err)
+	}
+	jsonEnd := bodyStart + int(decoder.InputOffset())
+	rest := strings.TrimLeftFunc(text[jsonEnd:], unicode.IsSpace)
+	closeStart := len(text) - len(rest)
+	if !strings.HasPrefix(rest, closeTag) {
+		return 0, 0, fmt.Errorf("tool call is missing %s", closeTag)
+	}
+	return jsonEnd, closeStart + len(closeTag), nil
+}
+
+func fencedBodyEnd(text string, bodyStart int) (int, int, error) {
+	if bodyStart < 0 || bodyStart > len(text) {
+		return 0, 0, fmt.Errorf("invalid fenced tool offset")
+	}
+	decoder := json.NewDecoder(strings.NewReader(text[bodyStart:]))
+	decoder.UseNumber()
+	var raw json.RawMessage
+	if err := decoder.Decode(&raw); err != nil {
+		return 0, 0, err
+	}
+	jsonEnd := bodyStart + int(decoder.InputOffset())
+	rest := strings.TrimLeftFunc(text[jsonEnd:], unicode.IsSpace)
+	closeStart := len(text) - len(rest)
+	if !strings.HasPrefix(rest, "```") {
+		return 0, 0, fmt.Errorf("fenced tool call is missing closing fence")
+	}
+	return jsonEnd, closeStart + 3, nil
+}
+
+func extractTaggedToolCalls(text string, allowed map[string]bool) (string, []toolInvocation, error) {
 	var clean strings.Builder
 	var calls []toolInvocation
 	rest := text
@@ -313,28 +374,41 @@ func extractTaggedToolCalls(text string, allowed map[string]bool) (string, []too
 			break
 		}
 		bodyStart := start + len(open)
-		relEnd := strings.Index(rest[bodyStart:], closeTag)
-		if relEnd < 0 {
-			clean.WriteString(rest)
-			break
+		bodyEnd, clearEnd, err := taggedBodyEnd(rest, bodyStart, closeTag)
+		if err != nil {
+			if open == clientToolCallOpen {
+				return "", nil, err
+			}
+			clean.WriteString(rest[:bodyStart])
+			rest = rest[bodyStart:]
+			continue
 		}
-		bodyEnd := bodyStart + relEnd
-		parsed := invocationsFromEnvelopes(parseToolEnvelopes(rest[bodyStart:bodyEnd]), allowed)
+		parsed, err := invocationsFromEnvelopes(parseToolEnvelopes(rest[bodyStart:bodyEnd]), allowed, false)
+		if err != nil {
+			if open == clientToolCallOpen {
+				return "", nil, err
+			}
+			clean.WriteString(rest[:clearEnd])
+			rest = rest[clearEnd:]
+			continue
+		}
 		if len(parsed) == 0 {
-			clearEnd := bodyEnd + len(closeTag)
+			if open == clientToolCallOpen {
+				return "", nil, fmt.Errorf("client tool call did not match a declared tool")
+			}
 			clean.WriteString(rest[:clearEnd])
 			rest = rest[clearEnd:]
 			continue
 		}
 		clean.WriteString(rest[:start])
 		calls = append(calls, parsed...)
-		rest = rest[bodyEnd+len(closeTag):]
+		rest = rest[clearEnd:]
 		changed = true
 	}
 	if !changed {
-		return text, nil
+		return text, nil, nil
 	}
-	return strings.TrimSpace(clean.String()), calls
+	return strings.TrimSpace(clean.String()), calls, nil
 }
 
 func dropEmptyFences(s string) string {
@@ -352,7 +426,7 @@ func dropEmptyFences(s string) string {
 	return ""
 }
 
-func extractFencedToolCalls(text string, allowed map[string]bool) (string, []toolInvocation) {
+func extractFencedToolCalls(text string, allowed map[string]bool) (string, []toolInvocation, error) {
 	var clean strings.Builder
 	var calls []toolInvocation
 	rest := text
@@ -360,38 +434,50 @@ func extractFencedToolCalls(text string, allowed map[string]bool) (string, []too
 		start := strings.Index(rest, "```")
 		if start < 0 {
 			clean.WriteString(rest)
-			break
+			if len(calls) > 0 {
+				return dropEmptyFences(strings.TrimSpace(clean.String())), calls, nil
+			}
+			return clean.String(), calls, nil
 		}
 		afterOpen := start + 3
 		nl := strings.IndexByte(rest[afterOpen:], '\n')
 		if nl < 0 {
 			clean.WriteString(rest)
-			break
+			if len(calls) > 0 {
+				return dropEmptyFences(strings.TrimSpace(clean.String())), calls, nil
+			}
+			return clean.String(), calls, nil
 		}
 		bodyStart := afterOpen + nl + 1
-		relEnd := strings.Index(rest[bodyStart:], "```")
-		if relEnd < 0 {
+		bodyEnd, clearEnd, err := fencedBodyEnd(rest, bodyStart)
+		if err != nil {
+			if closeOffset := strings.Index(rest[bodyStart:], "```"); closeOffset >= 0 {
+				clearEnd = bodyStart + closeOffset + 3
+				clean.WriteString(rest[:clearEnd])
+				rest = rest[clearEnd:]
+				continue
+			}
 			clean.WriteString(rest)
-			break
+			return clean.String(), calls, nil
 		}
-		bodyEnd := bodyStart + relEnd
-		parsed := invocationsFromEnvelopes(parseToolEnvelopes(strings.TrimSpace(rest[bodyStart:bodyEnd])), allowed)
+		parsed, err := invocationsFromEnvelopes(parseToolEnvelopes(strings.TrimSpace(rest[bodyStart:bodyEnd])), allowed, true)
+		if err != nil {
+			clean.WriteString(rest[:clearEnd])
+			rest = rest[clearEnd:]
+			continue
+		}
 		if len(parsed) == 0 {
-			clean.WriteString(rest[:bodyEnd+3])
-			rest = rest[bodyEnd+3:]
+			clean.WriteString(rest[:clearEnd])
+			rest = rest[clearEnd:]
 			continue
 		}
 		clean.WriteString(rest[:start])
 		calls = append(calls, parsed...)
-		rest = rest[bodyEnd+3:]
+		rest = rest[clearEnd:]
 	}
-	if len(calls) == 0 {
-		return text, nil
-	}
-	return dropEmptyFences(strings.TrimSpace(clean.String())), calls
 }
 
-func extractBareToolCall(text string, allowed map[string]bool) (string, []toolInvocation) {
+func extractBareToolCall(text string, allowed map[string]bool) (string, []toolInvocation, error) {
 	trimmed := strings.TrimSpace(text)
 	if strings.HasPrefix(trimmed, "```") {
 		if i := strings.Index(trimmed, "\n"); i >= 0 {
@@ -399,25 +485,42 @@ func extractBareToolCall(text string, allowed map[string]bool) (string, []toolIn
 		}
 	}
 	if !strings.HasPrefix(trimmed, "{") && !strings.HasPrefix(trimmed, "[") {
-		return text, nil
+		return text, nil, nil
 	}
-	calls := invocationsFromEnvelopes(parseToolEnvelopes(trimmed), allowed)
+	calls, err := invocationsFromEnvelopes(parseToolEnvelopes(trimmed), allowed, true)
+	if err != nil {
+		return "", nil, err
+	}
 	if len(calls) == 0 {
-		return text, nil
+		return text, nil, nil
 	}
-	return "", calls
+	return "", calls, nil
 }
 
-func parseClientToolCalls(text string, allowed map[string]bool) (string, []toolInvocation) {
-	clean, calls := extractTaggedToolCalls(text, allowed)
-	if len(calls) > 0 {
-		return dropEmptyFences(clean), calls
-	}
-	clean, calls = extractFencedToolCalls(text, allowed)
-	if len(calls) > 0 {
-		return clean, calls
+func parseUntaggedToolCalls(text string, allowed map[string]bool) (string, []toolInvocation, error) {
+	clean, calls, err := extractFencedToolCalls(text, allowed)
+	if err != nil || len(calls) > 0 {
+		return clean, calls, err
 	}
 	return extractBareToolCall(text, allowed)
+}
+
+func parseClientToolCalls(text string, allowed map[string]bool) (string, []toolInvocation, error) {
+	clean, calls, err := extractTaggedToolCalls(text, allowed)
+	if err != nil {
+		return "", nil, err
+	}
+	untaggedClean, untaggedCalls, err := parseUntaggedToolCalls(clean, allowed)
+	if err != nil {
+		return "", nil, err
+	}
+	if len(calls) == 0 {
+		return untaggedClean, untaggedCalls, nil
+	}
+	if len(untaggedCalls) > 0 {
+		calls = append(calls, untaggedCalls...)
+	}
+	return dropEmptyFences(untaggedClean), calls, nil
 }
 
 func limitToolInvocations(calls []toolInvocation, mode, name string, parallel bool) []toolInvocation {
@@ -434,7 +537,7 @@ func limitToolInvocations(calls []toolInvocation, mode, name string, parallel bo
 	return out
 }
 
-func nativeToolInvocations(calls []toolCallState, allowed map[string]bool) []toolInvocation {
+func nativeToolInvocations(calls []toolCallState, allowed map[string]bool) ([]toolInvocation, error) {
 	out := make([]toolInvocation, 0, len(calls))
 	for _, call := range calls {
 		name := resolveToolName(call.Name, allowed)
@@ -446,20 +549,21 @@ func nativeToolInvocations(calls []toolCallState, allowed map[string]bool) []too
 			identifier = "call_" + strings.ReplaceAll(uid(), "-", "")
 		}
 		args := strings.TrimSpace(call.Arguments)
-		if args == "" || !json.Valid([]byte(args)) {
-			args = "{}"
+		arguments, err := normalizeArgumentsObject(json.RawMessage(args))
+		if err != nil {
+			return nil, err
 		}
 		item := toolInvocation{ID: identifier, Type: "function"}
 		item.Function.Name = name
-		item.Function.Arguments = args
+		item.Function.Arguments = arguments
 		out = append(out, item)
 	}
-	return out
+	return out, nil
 }
 
-func parseToolChoiceRaw(raw json.RawMessage) (mode, name string, ok bool) {
+func parseToolChoiceRaw(raw json.RawMessage) (mode, name string, allowed map[string]bool, ok bool) {
 	if len(raw) == 0 || string(raw) == "null" {
-		return "auto", "", true
+		return "auto", "", nil, true
 	}
 	var s string
 	if json.Unmarshal(raw, &s) == nil {
@@ -469,31 +573,154 @@ func parseToolChoiceRaw(raw json.RawMessage) (mode, name string, ok bool) {
 			if s == "" {
 				s = "auto"
 			}
-			return s, "", true
+			return s, "", nil, true
 		default:
-			return "", "", false
+			return "", "", nil, false
 		}
 	}
 	var obj struct {
 		Type     string `json:"type"`
 		Name     string `json:"name"`
+		Mode     string `json:"mode"`
 		Function struct {
 			Name string `json:"name"`
 		} `json:"function"`
+		Custom struct {
+			Name string `json:"name"`
+		} `json:"custom"`
+		Tools []struct {
+			Type     string `json:"type"`
+			Name     string `json:"name"`
+			Function struct {
+				Name string `json:"name"`
+			} `json:"function"`
+			Custom struct {
+				Name string `json:"name"`
+			} `json:"custom"`
+		} `json:"tools"`
 	}
 	if json.Unmarshal(raw, &obj) != nil {
-		return "", "", false
+		return "", "", nil, false
 	}
 	if n := strings.TrimSpace(obj.Function.Name); n != "" {
-		return "function", n, true
+		return "function", n, nil, true
 	}
 	if n := strings.TrimSpace(obj.Name); n != "" {
-		return "function", n, true
+		return "function", n, nil, true
+	}
+	if n := strings.TrimSpace(obj.Custom.Name); n != "" {
+		return "function", n, nil, true
 	}
 	switch strings.ToLower(strings.TrimSpace(obj.Type)) {
 	case "auto", "none", "required":
-		return strings.ToLower(strings.TrimSpace(obj.Type)), "", true
+		return strings.ToLower(strings.TrimSpace(obj.Type)), "", nil, true
+	case "allowed_tools":
+		mode = strings.ToLower(strings.TrimSpace(obj.Mode))
+		if mode == "" {
+			mode = "required"
+		}
+		if mode != "auto" && mode != "required" {
+			return "", "", nil, false
+		}
+		allowed = make(map[string]bool, len(obj.Tools))
+		for _, tool := range obj.Tools {
+			toolName := strings.TrimSpace(tool.Function.Name)
+			if toolName == "" {
+				toolName = strings.TrimSpace(tool.Custom.Name)
+			}
+			if toolName == "" {
+				toolName = strings.TrimSpace(tool.Name)
+			}
+			if toolName != "" {
+				allowed[toolName] = true
+			}
+		}
+		return mode, "", allowed, true
 	default:
-		return "", "", false
+		return "", "", nil, false
 	}
+}
+
+func filterFunctionsByChoice(functions []requestedFunction, allowed map[string]bool) []requestedFunction {
+	if allowed == nil {
+		return functions
+	}
+	filtered := make([]requestedFunction, 0, len(functions))
+	for _, fn := range functions {
+		if allowed[strings.TrimSpace(fn.Name)] {
+			filtered = append(filtered, fn)
+		}
+	}
+	return filtered
+}
+
+type toolBridgeStreamFilter struct {
+	buffer  string
+	emitted bool
+}
+
+func (f *toolBridgeStreamFilter) Write(text string) string {
+	if text == "" {
+		return ""
+	}
+	f.buffer += text
+	markers := []string{clientToolCallOpen, genericToolCallOpen, functionCallOpen}
+	cutoff := len(f.buffer)
+	for _, marker := range markers {
+		if index := strings.Index(f.buffer, marker); index >= 0 && index < cutoff {
+			cutoff = index
+		}
+	}
+	if cutoff < len(f.buffer) {
+		for cutoff > 0 && strings.ContainsRune(" \t\r\n", rune(f.buffer[cutoff-1])) {
+			cutoff--
+		}
+		out := strings.TrimRight(f.buffer[:cutoff], " \t\r\n")
+		f.buffer = f.buffer[cutoff:]
+		if out != "" {
+			f.emitted = true
+		}
+		return out
+	}
+	hold := 0
+	for _, marker := range markers {
+		for size := 1; size < len(marker) && size <= len(f.buffer); size++ {
+			if strings.HasPrefix(marker, f.buffer[len(f.buffer)-size:]) {
+				if size > hold {
+					hold = size
+				}
+			}
+		}
+	}
+	trimmed := strings.TrimSpace(f.buffer)
+	if !f.emitted && (strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[")) {
+		return ""
+	}
+	emitLen := len(f.buffer) - hold
+	if emitLen < 0 {
+		emitLen = 0
+	}
+	if emitLen == 0 {
+		return ""
+	}
+	if hold > 0 {
+		for emitLen > 0 && strings.ContainsRune(" \t\r\n", rune(f.buffer[emitLen-1])) {
+			emitLen--
+		}
+	}
+	if emitLen == 0 {
+		return ""
+	}
+	out := f.buffer[:emitLen]
+	f.buffer = f.buffer[emitLen:]
+	if out != "" {
+		f.emitted = true
+	}
+	return out
+}
+
+func (f *toolBridgeStreamFilter) Flush() string {
+	out := f.buffer
+	f.buffer = ""
+	return out
 }
